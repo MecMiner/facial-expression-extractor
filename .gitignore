@@ -3,15 +3,31 @@ venv/
 env/
 ENV/
 .venv/
+
+# Segredos e Variáveis de Ambiente
+.env
+.env.*
 *.env
+!.env.example
+
+# Scripts locais e executáveis de túnel
+*.bat
+iniciar_worker.bat
+iniciar_tudo.bat
+rodar_worker.bat
+cloudflared.exe
+
+# Dados sensíveis / Mídias de voluntários (LGPD)
+storage/
 
 # Caches do Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+.pytest_cache/
 
-# Dados gerados pelo Pipeline (Dataset e Imagens)
+# Dados gerados pelo Pipeline local (Dataset e Imagens)
 dataset_extraido/
 imagens_teste/
 *.png
@@ -34,6 +50,7 @@ catalogo_*.csv
 pyfeat_calib_*/
 pyfeat_api_*/
 pyfeat_frames_*/
+pyfeat_tmp_*/
 
 # Caches de modelos neurais e Hugging Face
 .cache/

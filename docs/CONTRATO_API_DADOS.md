@@ -1,6 +1,6 @@
 # Contrato de Dados JSON, Mídias e Sincronização — GrimCoach
 
-> **Documento vivo (Versão `1.0.0` — 2026-12-21)**  
+> **Documento vivo (Versão `1.1.0` — 2026-12-21)**  
 > Este documento é a **fonte única de verdade** entre os 3 projetos do ecossistema GrimCoach:
 > 1. **Aplicativo Mobile (`grimcoach-apk`)** — React Native / Expo / MediaPipe FACS
 > 2. **API Principal (`grimcoach-api`)** — Autenticação, Perfis, Progresso, Loja, Ranking Semanal, Avaliações Clínicas e Manifest de Mídias
@@ -230,7 +230,19 @@ Estrutura completa salva localmente em `profileStorage.ts` e sincronizada com a 
 }
 ```
 **Emoções válidas (`emotion`):** `"alegria" | "tristeza" | "raiva" | "surpresa" | "medo" | "nojo" | "desprezo" | "neutro"`  
-**Níveis válidos (`level`):** `"nivel1" | "nivel2" | "nivel3" | "nivel4"`
+**Níveis válidos (`level`):** `"nivel1" | "nivel2" | "nivel3" | "nivel4"`  
+**Intensidades válidas (`intensity`):** `"high" | "medium" | "low" | "minimal"`
+
+#### Mapeamento Oficial entre Dificuldade do Jogo e Intensidade Muscular (Py-Feat)
+
+| Nível no Jogo (`level` / `difficultyLevel`) | Intensidade no Contrato (`intensity`) | Intensidade Muscular Py-Feat (`nivel_final`) | Faixa `forca_final` | Dificuldade Clínica para a Criança |
+|---|---|---|---|---|
+| `nivel1` | `high` | `apice` | `0.78 – 1.00` | **Mais fácil** — expressão explícita e nítida |
+| `nivel2` | `medium` | `moderada` | `0.58 – 0.78` | **Intermediária** — expressão moderada |
+| `nivel3` | `low` | `sutil` | `0.35 – 0.58` | **Difícil** — expressão sutil |
+| `nivel4` | `minimal` | `minima` | `0.15 – 0.35` | **Mais difícil** — microexpressão / sutileza mínima |
+
+> **Formato padrão das imagens:** WebP (`512x512`, `image/webp`) + thumbnail WebP (`160x160`, `_thumb.webp`), cada um com hash `sha256` e `sizeBytes` calculados individualmente para cache incremental offline no App Mobile.
 
 ### 4.3 Vídeos de Expressões para Pré-teste e Pós-teste — `GET /api/media/assessment-videos`
 *(Baixados inicialmente para funcionamento offline e atualizados quando `version`/`sha256` mudar)*
@@ -634,32 +646,150 @@ Permite que o app acumule dados offline durante dias (incluindo Pré-teste, sess
 
 ---
 
-## 9. Contrato da API de Captação de Imagens/Vídeos → API Principal
+## 9. Contrato da API de Captação de Mídias (`grimcoach-media-api`) ↔ Portal Web ↔ API Principal (Node)
 
-Para a 3ª aplicação (API/portal de captação de imagens e vídeos de voluntários/participantes):
+### 9.1 Arquitetura Híbrida Recomendada (MongoDB Atlas + REST API + Webhook Opcional)
+
+Como a `grimcoach-media-api` (Python + Py-Feat) executa processamento pesado de visão computacional em worker dedicado (local via Cloudflare Tunnel ou servidor GPU), adotamos um **modelo híbrido** que combina alta disponibilidade com desacoplamento:
+
+1. **MongoDB Atlas Compartilhado (`grimcoach`) — Persistência e Leitura 24/7 pela API Principal (Node):**
+   - Coleções padronizadas:
+     - `contribuicoes_faciais` — controle de jobs de vídeo (`na_fila | processando | concluido | rejeitado | erro`), auditoria LGPD e hash do vídeo.
+     - `amostras_faciais` — recortes faciais individuais contendo tanto os campos legados em PT-BR (`id_face`, `emocao_final`, `nivel_final`, `aprovado_para_app`, `desativada`, `avaliacao_voluntario`, `avaliacao_especialista`, `metadados_ia`) quanto os campos canônicos deste contrato (`captureId`, `emotionLabel`, `difficultyLevel`, `intensity`, `participantCode`, `storageKey`, `thumbnailStorageKey`, `mimeType`, `sha256`, `sizeBytes`, `version`, `facsValidation`, `reviewStatus`, `targetUsage`, `updatedAt`).
+     - `media_pack_metadata` — documento `_id: "expressionImages"` com `packVersion` inteiro incremental sempre que uma captura é aprovada, alterada ou desativada.
+   - **Vantagem:** a API Principal (Node) consegue gerar `GET /api/content/manifest` e `GET /api/media/expressions` 24/7 mesmo se o worker Python estiver temporariamente offline ou reiniciando.
+2. **Endpoints HTTP REST na `grimcoach-media-api`:**
+   - Permitem ingestão pelo Portal Web, acompanhamento de status, consulta desacoplada de capturas/pacotes e curadoria com atualização automática de `version` e `packVersion`.
+   - Autenticação entre serviços via header `X-API-Key: <API_KEY>` (configurável no `.env`; quando vazio, opera em modo transição).
+3. **Webhook Push Opcional (Python → Node):**
+   - Quando `NODE_WEBHOOK_URL` está definida no `.env`, o worker envia `POST` assíncrono com header `X-Webhook-Secret` para avisar a API Principal assim que um vídeo termina de processar ou uma curadoria é concluída.
+4. **URLs Desacopladas por `storageKey`:**
+   - Todos os registros salvam chaves relativas (`faces/face_xxx.webp`, `faces/thumbs/face_xxx_thumb.webp`, `videos/sub_xxx.webm`). Ao migrar de disco local/Cloudflare Tunnel para CDN (Cloudflare R2 / S3), basta alterar `PUBLIC_MEDIA_BASE_URL` (e o adaptador `MediaStorage`) sem invalidar registros antigos no banco.
+
+---
+
+### 9.2 Endpoints da `grimcoach-media-api`
+
+| Método | Endpoint | Uso Principal | Auth |
+|---|---|---|---|
+| `GET` | `/health` | Status do serviço, MongoDB, detector Py-Feat, device (`cpu`/`cuda`) e fila pendente | Público |
+| `POST` | `/api/v1/enviar-video` | Portal Web envia vídeo gravado (`multipart/form-data`) → retorna `202 Accepted` | `X-API-Key` |
+| `GET` | `/api/v1/jobs/{session_id}` | Consultar status do processamento do vídeo (`na_fila`, `processando`, `concluido`, `rejeitado`, `erro`) | `X-API-Key` |
+| `GET` | `/api/v1/captures` | Listar capturas no schema da Seção 9.3 (filtros: `emotion`, `level`, `intensity`, `review_status`, `approved_only`, `session_id`, `access_key`, `limit`, `offset`) | `X-API-Key` |
+| `GET` | `/api/v1/media/expressions` | Exportar pacote de imagens aprovadas no formato exato da **Seção 4.2** (`packVersion`, `totalFiles`, `totalSizeBytes`, `items`) | `X-API-Key` |
+| `PATCH` | `/api/v1/captures/{capture_id}/review` | Registrar curadoria do voluntário ou especialista, atualizar rótulos/aprovação e incrementar `packVersion` | `X-API-Key` |
+
+#### `POST /api/v1/enviar-video` (`multipart/form-data`)
+- **Campos obrigatórios:** `video` (`.mp4 | .webm | .mov | .avi | .mkv`, limite padrão 50 MB), `selected_emotion` (uma das 8 emoções válidas, incluindo `"neutro"`), `email`.
+- **Campos opcionais:**
+  - `consent_version` (padrão `"v1.0-2026"`), `consent_signed` (padrão `true` — obrigatório ser `true`)
+  - `participant_age_group` (`"child" | "teen" | "adult" | "senior" | "unknown"`, padrão `"unknown"`)
+  - `participant_code` (opcional; se omitido, a API gera código anônimo estável `VOL-XXXXXXXX` a partir do hash SHA-256 do e-mail)
+  - `target_usage` (lista separada por vírgula: `"game_phases"`, `"assessment"`, padrão `"game_phases"`)
+  - `skip_frames` (`1..30`, padrão `2`), `amostras_por_nivel` (`1..10`, padrão `2`), `tamanho_imagem` (`256..1024`, padrão `512`)
+
+**Resposta `202 Accepted`:**
+```json
+{
+  "status": "recebido",
+  "email": "voluntario@exemplo.com",
+  "session_id": "sub_a1b2c3d4e5f6",
+  "access_key": "chave-segura-curadoria",
+  "participant_code": "VOL-9F8A7B6C",
+  "status_url": "/api/v1/jobs/sub_a1b2c3d4e5f6"
+}
+```
+
+#### `PATCH /api/v1/captures/{capture_id}/review` (Curadoria)
+```json
+{
+  "reviewer_role": "specialist",
+  "approved": true,
+  "reviewer_name": "Dra. Ana",
+  "note": "Expressão nítida e bem iluminada.",
+  "validated_emotion": "alegria",
+  "validated_level": "nivel1",
+  "target_usage": ["game_phases", "assessment"],
+  "active": true
+}
+```
+*(Aceita `reviewer_role`: `"volunteer" | "specialist"`. Para `"volunteer"`, também aceita `rating: 1..5`. Em `validated_level`, aceita tanto `nivel1..nivel4` quanto `apice | moderada | sutil | minima`.)*
+
+---
+
+### 9.3 Schema Canônico da Captura (`CaptureContractItem`)
+
+Retornado por `GET /api/v1/captures` e `PATCH /api/v1/captures/{capture_id}/review` (e espelhado na coleção `amostras_faciais`):
 
 ```json
 {
-  "captureId": "cap_20261221_0042",
+  "captureId": "face_1244d0245a",
+  "sessionId": "sub_a1b2c3d4e5f6",
   "mediaType": "image",
   "emotionLabel": "alegria",
-  "difficultyLevel": "nivel2",
+  "difficultyLevel": "nivel1",
+  "intensity": "high",
+  "intensityLabel": "apice",
   "consentSigned": true,
-  "participantCode": "VOL-042",
+  "participantCode": "VOL-9F8A7B6C",
   "participantAgeGroup": "child",
-  "fileUrl": "https://storage.grimcoach.com/raw/cap_20261221_0042.webp",
+  "fileUrl": "https://cdn.grimcoach.com/static/faces/face_1244d0245a.webp",
+  "thumbnailUrl": "https://cdn.grimcoach.com/static/faces/thumbs/face_1244d0245a_thumb.webp",
+  "storageKey": "faces/face_1244d0245a.webp",
+  "thumbnailStorageKey": "faces/thumbs/face_1244d0245a_thumb.webp",
   "mimeType": "image/webp",
   "sha256": "f4e3d2c1...",
+  "sizeBytes": 38420,
+  "version": 1,
   "facsValidation": {
-    "validatedByMediaPipe": true,
+    "engine": "py-feat",
+    "validatedByMediaPipe": false,
+    "validatedByPyFeat": true,
     "dominantEmotion": "joy",
-    "confidence": 0.87
+    "dominantEmotionPt": "alegria",
+    "confidence": 0.912,
+    "intensityScore": 0.845,
+    "auPeak": "AU12",
+    "deltaAuPeak": 0.78,
+    "sharpnessScore": 142.5,
+    "headPose": {
+      "pitch": -2.4,
+      "yaw": 4.1,
+      "roll": 0.8
+    },
+    "frame": 42,
+    "secondInVideo": 1.4
   },
   "reviewStatus": "approved",
+  "approvedForApp": true,
   "targetUsage": ["game_phases", "assessment"],
-  "createdAt": "2026-12-21T19:00:00.000Z"
+  "createdAt": "2026-12-21T19:00:00.000Z",
+  "updatedAt": "2026-12-21T20:15:00.000Z"
 }
 ```
+**Valores de `reviewStatus`:** `"pending" | "volunteer_approved" | "approved" | "rejected"`
+
+---
+
+### 9.4 Eventos de Webhook Opcionais (`grimcoach-media-api` → `grimcoach-api` Node)
+
+Enviados via `POST` para `NODE_WEBHOOK_URL` com header `X-Webhook-Secret`:
+```json
+{
+  "event": "VIDEO_PROCESSED",
+  "occurredAt": "2026-12-21T20:20:00.000Z",
+  "data": {
+    "sessionId": "sub_a1b2c3d4e5f6",
+    "participantCode": "VOL-9F8A7B6C",
+    "emotionLabel": "alegria",
+    "totalFaces": 6,
+    "captureIds": ["face_1244d0245a", "face_20c1cab37e"],
+    "videoStorageKey": "videos/sub_a1b2c3d4e5f6.webm",
+    "videoSha256": "9b12f0a7c4..."
+  }
+}
+```
+**Eventos emitidos:** `"VIDEO_PROCESSED" | "VIDEO_REJECTED" | "CAPTURE_REVIEWED"`
 
 ---
 
@@ -668,3 +798,4 @@ Para a 3ª aplicação (API/portal de captação de imagens e vídeos de volunt�
 | Versão | Data | Alterações |
 |---|---|---|
 | `1.0.0` | 2026-12-21 | Versão inicial com contratos de Auth, Perfil, Manifest de Mídias (imagens + vídeos de pré/pós-teste + tutoriais), Pré/Pós-teste clínico, Telemetria Fases 1–9, Loja, Ranking Semanal, Sync em lote offline-first e API de Captação de Mídias. |
+| `1.1.0` | 2026-12-21 | Formalização do mapeamento clínico `nivel1..nivel4` ↔ intensidade Py-Feat (`apice..minima` / `high..minimal`), padrão WebP + thumbnail + SHA-256 por imagem, arquitetura híbrida (MongoDB Atlas + REST API + Webhook opcional), endpoints da `grimcoach-media-api` (`/health`, `/api/v1/enviar-video`, `/api/v1/jobs/{session_id}`, `/api/v1/captures`, `/api/v1/media/expressions`, `/api/v1/captures/{capture_id}/review`) e schema detalhado de `facsValidation` (Py-Feat). |
