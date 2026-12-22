@@ -356,12 +356,10 @@ class MediaRepository:
                 update_set["desativada"] = not active
             else:
                 update_set["desativada"] = False
-            should_bump_pack = True
-
-        if target_usage is not None:
-            update_set["targetUsage"] = target_usage
-        if active is not None:
-            update_set["desativada"] = not active
+            if target_usage is not None:
+                update_set["targetUsage"] = target_usage
+            if active is not None:
+                update_set["desativada"] = not active
             should_bump_pack = True
 
         updated = self.amostras.find_one_and_update(
