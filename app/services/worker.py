@@ -340,8 +340,11 @@ class VideoProcessingWorker:
             except Exception as exc:
                 logger.error("[WORKER ERRO] Falha crítica no job %s: %s", job.session_id, exc)
                 logger.debug(traceback.format_exc())
+                safe_error = (
+                    "Falha técnica durante a análise facial do vídeo. Tente enviar novamente."
+                )
                 try:
-                    await asyncio.to_thread(self.repository.mark_error, job.session_id, str(exc))
+                    await asyncio.to_thread(self.repository.mark_error, job.session_id, safe_error)
                 except Exception as db_exc:
                     logger.error("[WORKER ERRO] Falha ao registrar erro no MongoDB: %s", db_exc)
                 await self.mailer.send_error_email(job.email, job.selected_emotion)

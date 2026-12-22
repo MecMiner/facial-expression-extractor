@@ -45,20 +45,30 @@ def _get_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class Settings:
-    # Servidor
+    # Servidor (127.0.0.1 por padrão para nunca expor porta 8000 na rede local/Wi-Fi)
     app_host: str
     app_port: int
     app_env: str
     log_level: str
 
-    # URLs e CORS
+    # URLs, CORS e Trusted Hosts
     public_media_base_url: str
     frontend_curation_url: str
     cors_allowed_origins: tuple[str, ...]
+    allowed_hosts: tuple[str, ...]
 
-    # Segurança
+    # Segurança, Rate Limit e Anti-DoS
     api_key: str
     max_upload_mb: int
+    min_free_disk_mb: int
+    max_queue_pending: int
+    max_extracted_frames: int
+    max_video_scan_frames: int
+    max_input_frame_side: int
+    rate_limit_per_minute: int
+    upload_rate_limit_per_minute: int
+    auth_fail_ban_threshold: int
+    auth_fail_ban_seconds: int
 
     # MongoDB
     mongo_uri: str
@@ -92,6 +102,10 @@ class Settings:
     recover_queue_on_startup: bool
 
     @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @property
     def videos_dir(self) -> Path:
         return self.storage_dir / "videos"
 
@@ -110,6 +124,10 @@ class Settings:
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
+
+    @property
+    def min_free_disk_bytes(self) -> int:
+        return self.min_free_disk_mb * 1024 * 1024
 
     def ensure_directories(self) -> None:
         for directory in (
@@ -136,6 +154,16 @@ def get_settings() -> Settings:
         if origin.strip()
     )
 
+    hosts_raw = os.getenv(
+        "ALLOWED_HOSTS",
+        "api.grimcoach.com.br,localhost,127.0.0.1",
+    )
+    allowed_hosts = tuple(
+        host.strip().lower()
+        for host in hosts_raw.split(",")
+        if host.strip()
+    )
+
     storage_dir_env = os.getenv("STORAGE_DIR", "").strip()
     storage_dir = Path(storage_dir_env) if storage_dir_env else (PROJECT_ROOT / "storage")
 
@@ -144,7 +172,7 @@ def get_settings() -> Settings:
         image_format = "webp"
 
     return Settings(
-        app_host=os.getenv("APP_HOST", "0.0.0.0").strip(),
+        app_host=os.getenv("APP_HOST", "127.0.0.1").strip(),
         app_port=_get_int("APP_PORT", 8000),
         app_env=os.getenv("APP_ENV", "production").strip().lower(),
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
@@ -153,8 +181,18 @@ def get_settings() -> Settings:
             "FRONTEND_CURATION_URL", "https://grimcoach.com.br/colaborador"
         ).strip(),
         cors_allowed_origins=cors_origins,
+        allowed_hosts=allowed_hosts,
         api_key=os.getenv("API_KEY", "").strip(),
         max_upload_mb=max(1, _get_int("MAX_UPLOAD_MB", 50)),
+        min_free_disk_mb=max(256, _get_int("MIN_FREE_DISK_MB", 2048)),
+        max_queue_pending=max(1, _get_int("MAX_QUEUE_PENDING", 15)),
+        max_extracted_frames=max(10, _get_int("MAX_EXTRACTED_FRAMES", 120)),
+        max_video_scan_frames=max(30, _get_int("MAX_VIDEO_SCAN_FRAMES", 1800)),
+        max_input_frame_side=max(320, _get_int("MAX_INPUT_FRAME_SIDE", 1280)),
+        rate_limit_per_minute=max(30, _get_int("RATE_LIMIT_PER_MINUTE", 240)),
+        upload_rate_limit_per_minute=max(2, _get_int("UPLOAD_RATE_LIMIT_PER_MINUTE", 20)),
+        auth_fail_ban_threshold=max(5, _get_int("AUTH_FAIL_BAN_THRESHOLD", 15)),
+        auth_fail_ban_seconds=max(60, _get_int("AUTH_FAIL_BAN_SECONDS", 300)),
         mongo_uri=os.getenv("MONGO_URI", "mongodb://localhost:27017").strip(),
         mongo_db_name=os.getenv("MONGO_DB_NAME", "grimcoach").strip(),
         mongo_timeout_ms=max(1000, _get_int("MONGO_TIMEOUT_MS", 5000)),

@@ -31,17 +31,33 @@ from app.services.webhook import NodeWebhookService
 from app.services.worker import VideoJobPayload
 
 
-def _make_test_settings(tmp_dir: Path, api_key: str = "") -> Settings:
+def _make_test_settings(
+    tmp_dir: Path,
+    api_key: str = "",
+    app_env: str = "test",
+    auth_fail_ban_threshold: int = 15,
+    max_extracted_frames: int = 120,
+) -> Settings:
     return Settings(
         app_host="127.0.0.1",
         app_port=8000,
-        app_env="test",
+        app_env=app_env,
         log_level="WARNING",
         public_media_base_url="https://cdn.grimcoach.com",
-        frontend_curation_url="https://grimcoach.com.br/avaliar",
+        frontend_curation_url="https://grimcoach.com.br/colaborador",
         cors_allowed_origins=("https://grimcoach.com.br",),
+        allowed_hosts=("testserver", "api.grimcoach.com.br", "localhost", "127.0.0.1"),
         api_key=api_key,
         max_upload_mb=2,
+        min_free_disk_mb=1,
+        max_queue_pending=15,
+        max_extracted_frames=max_extracted_frames,
+        max_video_scan_frames=1800,
+        max_input_frame_side=1280,
+        rate_limit_per_minute=240,
+        upload_rate_limit_per_minute=20,
+        auth_fail_ban_threshold=auth_fail_ban_threshold,
+        auth_fail_ban_seconds=300,
         mongo_uri="mongodb://localhost:27017",
         mongo_db_name="grimcoach_test",
         mongo_timeout_ms=2000,
@@ -599,6 +615,91 @@ class GrimCoachMediaApiTests(unittest.TestCase):
             sub = repo.get_submission_by_session("sub_basal01")
             self.assertEqual(sub["status_processamento"], "rejeitado")
             self.assertIn("basal", sub["motivo_rejeicao"].lower())
+
+    def test_security_hardening_production_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # 1. Fail-closed quando API_KEY vazia em produção
+            prod_no_key = _make_test_settings(tmp_path, api_key="", app_env="production")
+            app_closed = create_app(
+                settings=prod_no_key,
+                repository=FakeRepository(prod_no_key),
+                storage=LocalMediaStorage(prod_no_key),
+                vision=VisionPipeline(prod_no_key, detector=FakeDetector()),
+                preload_detector=False,
+                connect_db=False,
+            )
+            with TestClient(app_closed) as client:
+                self.assertEqual(client.get("/api/v1/captures").status_code, 503)
+                # /docs e /openapi.json desativados em produção
+                self.assertEqual(client.get("/docs").status_code, 404)
+                self.assertEqual(client.get("/openapi.json").status_code, 404)
+                # /static/videos nunca exposto publicamente
+                self.assertEqual(client.get("/static/videos/test.webm").status_code, 404)
+                # Headers de segurança presentes
+                h = client.get("/health")
+                self.assertEqual(h.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(h.headers.get("x-frame-options"), "DENY")
+                self.assertEqual(h.headers.get("referrer-policy"), "no-referrer")
+                self.assertIn("default-src 'none'", h.headers.get("content-security-policy", ""))
+
+            # 2. Magic bytes rejeita executável disfarçado de .mp4 + anti-força bruta + anti-traversal
+            prod_key = _make_test_settings(
+                tmp_path,
+                api_key="super-secret-prod-key",
+                app_env="production",
+                auth_fail_ban_threshold=5,
+                max_extracted_frames=5,
+            )
+            repo = FakeRepository(prod_key)
+            storage = LocalMediaStorage(prod_key)
+            vision = VisionPipeline(prod_key, detector=FakeDetector())
+            app_hardened = create_app(
+                settings=prod_key,
+                repository=repo,
+                storage=storage,
+                vision=vision,
+                preload_detector=False,
+                connect_db=False,
+            )
+            # Cria imagem válida e arquivo não-imagem para testar /static/faces
+            valid_img = np.full((64, 64, 3), 100, dtype=np.uint8)
+            saved = storage.save_face_image(valid_img, "face_safe01")
+            (prod_key.faces_dir / "malicious.html").write_text("<script>alert(1)</script>")
+
+            # Testa limite anti-video-bomb (24 frames -> máx 5 extraídos)
+            vid_path = tmp_path / "bomb_test.mp4"
+            _create_synthetic_video(vid_path, num_frames=24)
+            batch = vision.extract_frames(str(vid_path), skip_frames=1)
+            self.assertEqual(len(batch.file_paths), 5)
+
+            with TestClient(app_hardened) as client:
+                headers = {"X-API-Key": "super-secret-prod-key"}
+
+                # Serve imagem WebP legítima, bloqueia HTML e path traversal
+                ok_face = client.get(f"/static/{saved.storage_key}")
+                self.assertEqual(ok_face.status_code, 200)
+                self.assertEqual(ok_face.headers.get("content-type"), "image/webp")
+                self.assertEqual(client.get("/static/faces/malicious.html").status_code, 404)
+                self.assertEqual(client.get("/static/faces/..%2F..%2F.env").status_code, 404)
+
+                # Rejeita executável PE ('MZ...') renomeado para .mp4
+                fake_exe = client.post(
+                    "/api/v1/enviar-video",
+                    headers=headers,
+                    files={"video": ("virus.mp4", b"MZ\x90\x00\x03\x00\x00\x00fakeexe12345", "video/mp4")},
+                    data={"selected_emotion": "alegria", "email": "vol@test.com"},
+                )
+                self.assertEqual(fake_exe.status_code, 400)
+                self.assertIn("binário inválido", fake_exe.json()["detail"].lower())
+
+                # 5 falhas consecutivas de X-API-Key disparam banimento temporário 429
+                for i in range(4):
+                    r = client.get("/api/v1/captures", headers={"X-API-Key": f"wrong-{i}"})
+                    self.assertEqual(r.status_code, 401)
+                banned = client.get("/api/v1/captures", headers={"X-API-Key": "wrong-final"})
+                self.assertEqual(banned.status_code, 429)
+                self.assertIsNotNone(banned.headers.get("retry-after"))
 
 
 if __name__ == "__main__":

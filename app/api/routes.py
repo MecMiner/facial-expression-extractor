@@ -8,10 +8,11 @@ import os
 import secrets
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.core.config import Settings, get_settings
 from app.core.constants import (
@@ -24,6 +25,8 @@ from app.core.constants import (
     normalize_emotion,
 )
 from app.core.security import (
+    ensure_sufficient_disk_space,
+    extract_client_ip,
     generate_participant_code,
     hash_ip,
     save_upload_with_limit,
@@ -45,6 +48,13 @@ from app.services.worker import VideoJobPayload
 logger = logging.getLogger("GrimCoachMediaAPI.routes")
 router = APIRouter()
 
+_ALLOWED_FACE_MIME: dict[str, str] = {
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
 
 def _resolve_request_base_url(request: Request) -> str:
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
@@ -58,6 +68,37 @@ def _parse_target_usage(raw_usage: str) -> list[str]:
     items = [part.strip().lower() for part in raw_usage.split(",") if part.strip()]
     valid = [item for item in items if item in TARGET_USAGES_VALIDOS]
     return valid or ["game_phases"]
+
+
+@router.get("/static/faces/{file_path:path}", include_in_schema=False)
+async def serve_face_image(file_path: str, request: Request):
+    """Serve somente imagens de rostos recortados com bloqueio estrito contra path traversal."""
+    settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
+    if not file_path or "\\" in file_path or ".." in file_path or "\x00" in file_path:
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+
+    faces_root = settings.faces_dir.resolve()
+    try:
+        candidate = (faces_root / file_path).resolve()
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+
+    if not candidate.is_relative_to(faces_root) or not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+
+    ext = candidate.suffix.lower()
+    media_type = _ALLOWED_FACE_MIME.get(ext)
+    if not media_type:
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+
+    return FileResponse(
+        path=candidate,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/health", response_model=HealthResponse, tags=["Monitoramento"])
@@ -108,6 +149,16 @@ async def receber_video_assincrono(
     if not repo.connected:
         raise HTTPException(status_code=503, detail="Banco de dados temporariamente indisponível.")
 
+    # Proteção contra exaustão de disco e fila sobrecarregada
+    ensure_sufficient_disk_space(settings.storage_dir, settings.min_free_disk_bytes)
+    pending_count = await asyncio.to_thread(repo.count_pending_submissions)
+    if pending_count >= settings.max_queue_pending:
+        raise HTTPException(
+            status_code=429,
+            detail="Fila de processamento cheia no momento. Tente novamente em alguns instantes.",
+            headers={"Retry-After": "30"},
+        )
+
     normalized_emotion = normalize_emotion(selected_emotion)
     if normalized_emotion not in EMOCOES_VALIDAS:
         raise HTTPException(
@@ -132,7 +183,7 @@ async def receber_video_assincrono(
             detail=f"Faixa etária inválida. Valores aceitos: {', '.join(AGE_GROUPS_VALIDOS)}.",
         )
 
-    original_filename = video.filename or "upload.webm"
+    original_filename = Path(video.filename or "upload.webm").name
     ext = os.path.splitext(original_filename)[1].lower()
     if ext not in ALLOWED_VIDEO_EXTENSIONS:
         raise HTTPException(
@@ -150,9 +201,10 @@ async def receber_video_assincrono(
         upload=video,
         destination=queue_video_path,
         max_bytes=settings.max_upload_bytes,
+        extension=ext,
     )
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = extract_client_ip(request)
     request_base_url = _resolve_request_base_url(request)
     now = datetime.now(timezone.utc)
 
@@ -169,9 +221,9 @@ async def receber_video_assincrono(
         "consent_version": consent_version,
         "consent_timestamp": now.isoformat(),
         "ip_address_hash": hash_ip(client_ip),
-        "user_agent": request.headers.get("user-agent", "unknown"),
+        "user_agent": request.headers.get("user-agent", "unknown")[:256],
         "selected_emotion": normalized_emotion,
-        "video_arquivo_original": original_filename,
+        "video_arquivo_original": original_filename[:128],
         "video_upload_size_bytes": uploaded_size,
         "queue_video_path": str(queue_video_path),
         "request_base_url": request_base_url,
@@ -225,19 +277,11 @@ async def receber_video_assincrono(
 )
 async def consultar_status_job(session_id: str, request: Request):
     repo: MediaRepository = request.app.state.repository
-    storage = request.app.state.storage
     doc = await asyncio.to_thread(repo.get_submission_by_session, session_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Sessão de processamento não encontrada.")
 
-    fallback_base = _resolve_request_base_url(request)
-    video_key = doc.get("video_storage_key")
-    video_url = (
-        storage.build_public_url(video_key, fallback_base_url=fallback_base)
-        if video_key
-        else doc.get("video_url")
-    )
-
+    # Vídeos brutos permanecem privados no disco (não expostos em URL pública)
     return JobStatusResponse(
         session_id=str(doc["session_id"]),
         participant_code=str(doc.get("participant_code") or "VOL-LEGACY"),
@@ -247,7 +291,7 @@ async def consultar_status_job(session_id: str, request: Request):
         total_faces_salvas=int(doc.get("total_faces_salvas") or 0),
         motivo_rejeicao=doc.get("motivo_rejeicao"),
         erro_detalhe=doc.get("erro_detalhe"),
-        video_url=video_url,
+        video_url=None,
         video_file_hash=doc.get("video_file_hash"),
         video_fps=doc.get("video_fps"),
         tempo_primeira_deteccao=doc.get("tempo_primeira_deteccao"),

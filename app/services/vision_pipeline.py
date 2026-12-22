@@ -104,13 +104,26 @@ class VisionPipeline:
         frame_map: dict[str, dict[str, Any]] = {}
         fps = self.sanitize_fps(cap.get(cv2.CAP_PROP_FPS))
 
+        max_extracted = self.settings.max_extracted_frames
+        max_scan = self.settings.max_video_scan_frames
+        max_side = self.settings.max_input_frame_side
+
         idx = 0
         try:
-            while cap.isOpened():
+            while cap.isOpened() and idx < max_scan and len(file_paths) < max_extracted:
                 ret, frame = cap.read()
                 if not ret:
                     break
                 if idx % skip == 0:
+                    # Redimensiona frames 4K/muito grandes para proteger disco, RAM e CPU
+                    h, w = frame.shape[:2]
+                    if max(h, w) > max_side:
+                        scale = max_side / float(max(h, w))
+                        frame = cv2.resize(
+                            frame,
+                            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                            interpolation=cv2.INTER_AREA,
+                        )
                     filename = f"f_{idx:06d}.png"
                     img_path = os.path.join(temp_dir, filename)
                     cv2.imwrite(img_path, frame)
