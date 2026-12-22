@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-CONTRACT_VERSION = "1.4.0"
+CONTRACT_VERSION = "1.5.0"
 
 # 8 emoções canônicas da Seção 4.2 do CONTRATO_API_DADOS.md
 EMOCOES_VALIDAS: tuple[str, ...] = (
