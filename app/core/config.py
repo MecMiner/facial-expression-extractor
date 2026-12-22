@@ -150,7 +150,7 @@ def get_settings() -> Settings:
         log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
         public_media_base_url=os.getenv("PUBLIC_MEDIA_BASE_URL", "").strip().rstrip("/"),
         frontend_curation_url=os.getenv(
-            "FRONTEND_CURATION_URL", "https://grimcoach.com.br/avaliar"
+            "FRONTEND_CURATION_URL", "https://grimcoach.com.br/colaborador"
         ).strip(),
         cors_allowed_origins=cors_origins,
         api_key=os.getenv("API_KEY", "").strip(),
